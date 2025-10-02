@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Toolvinci — Estrattore colori (5 dominanti)</title>
+  <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+  <style>
+    :root{
+      --brand:#0927eb; --brand-50:#eef1ff; --brand-100:#e0e5ff; --brand-600:#0b22c5;
+      --bg:#f7f7fb; --card:#ffffff; --muted:#667085;
+      --r-xl:22px; --r-lg:18px; --r-md:14px; --r-sm:10px;
+    }
+    body{ background:var(--bg); color:#0b1220; -webkit-font-smoothing:antialiased; }
+    .dropzone{border:2px dashed var(--brand); background:var(--brand-50)}
+    .btn-brand{background:var(--brand); color:#fff}
+    .btn-brand:hover{background:var(--brand-600)}
+    .card{ background:var(--card); border-radius:var(--r-lg); box-shadow:0 1px 2px rgba(16,24,40,.06) }
+    .swatch{ width:68px; height:48px; border-radius:12px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.06); }
+    .copyable{ cursor:pointer; border-radius:10px; }
+    .copyable:hover{ background:rgba(9,39,235,.06); }
+    .toast{ position:fixed; left:50%; transform:translateX(-50%); bottom:18px; background:#111827; color:#fff;
+            padding:.55rem .8rem; border-radius:12px; font-size:.85rem; opacity:.96 }
+  </style>
+</head>
+<body>
+  <main class="max-w-4xl mx-auto p-6">
+    <!-- Header -->
+    <header class="mb-6 flex items-center gap-4">
+      <img src="copack-logo-square.png" alt="Toolvinci" class="h-12 w-12 rounded-lg bg-white object-contain">
+      <div class="flex-1">
+        <h1 class="text-xl font-semibold" style="color:var(--brand)">Estrattore colori (5 dominanti)</h1>
+        <p class="text-sm text-gray-600">Carica un’immagine: il tool calcola i <strong>5 colori predominanti</strong> e li mostra con <strong>RGB</strong> e <strong>HEX</strong>. Tutto <em>client-side</em>.</p>
+      </div>
+    </header>
+
+    <!-- Uploader + Anteprima -->
+    <section class="card p-5 space-y-4">
+      <div class="grid md:grid-cols-3 gap-4">
+        <div class="md:col-span-2">
+          <label class="block text-sm text-gray-700 mb-2">Carica immagine (PNG/JPEG/WEBP)</label>
+          <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp" class="w-full" />
+          <div id="drop" class="dropzone rounded-xl mt-3 p-6 text-center text-gray-800">
+            Trascina qui l’immagine
+          </div>
+        </div>
+        <div class="space-y-2">
+          <div class="text-sm text-gray-700">Anteprima</div>
+          <div class="rounded-xl overflow-hidden bg-white border border-gray-200 flex items-center justify-center" style="height:120px">
+            <img id="preview" alt="Anteprima" class="max-h-full max-w-full">
+          </div>
+          <button id="analyzeBtn" class="w-full px-3 py-2 rounded-xl btn-brand disabled:opacity-50" disabled>Analizza colori</button>
+          <div id="status" class="text-xs text-gray-500"></div>
+        </div>
+      </div>
+
+      <!-- Risultati -->
+      <div>
+        <h2 class="text-lg font-semibold mb-3">Palette estratta</h2>
+        <div id="results" class="space-y-3">
+          <!-- righe generate qui -->
+        </div>
+      </div>
+    </section>
+
+    <footer class="mt-6 text-xs text-gray-500">
+      <p>Nota: i pixel con alpha 0 vengono ignorati. Il calcolo usa un raggruppamento per “bucket” colore per essere stabile e veloce.</p>
+    </footer>
+  </main>
+
+  <!-- Canvas di lavoro nascosto -->
+  <canvas id="work" class="hidden"></canvas>
+
+  <script>
+    // ---------- Helpers base ----------
+    const $ = (s, r=document) => r.querySelector(s);
+    const el = {
+      file: $("#fileInput"),
+      drop: $("#drop"),
+      preview: $("#preview"),
+      analyze: $("#analyzeBtn"),
+      results: $("#results"),
+      status: $("#status"),
+      work: $("#work")
+    };
+    let currentFile = null;
+
+    function toast(msg){
+      const n = document.createElement('div');
+      n.className = 'toast';
+      n.textContent = msg;
+      document.body.appendChild(n);
+      setTimeout(()=> n.remove(), 1100);
+    }
+    function rgbToHex(r,g,b){
+      const h = n => n.toString(16).padStart(2,'0');
+      return '#' + h(r) + h(g) + h(b);
+    }
+    function copyText(text){
+      if(navigator.clipboard && location.protocol.startsWith('https')){
+        navigator.clipboard.writeText(text).then(()=> toast('Copiato')).catch(()=>{});
+      }else{
+        // fallback semplice
+        const ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        try{ document.execCommand('copy'); toast('Copiato'); }catch{}
+        ta.remove();
+      }
+    }
+
+    // ---------- Caricamento immagine ----------
+    function setImage(file){
+      currentFile = file;
+      const url = URL.createObjectURL(file);
+      el.preview.onload = ()=> { URL.revokeObjectURL(url); };
+      el.preview.src = url;
+      el.analyze.disabled = false;
+      el.status.textContent = '';
+    }
+
+    el.file.addEventListener('change', e=>{
+      const f = e.target.files && e.target.files[0];
+      if(!f) return;
+      if(!/^image\/(png|jpeg|webp)$/i.test(f.type)){
+        el.status.textContent = 'Formato non supportato.'; return;
+      }
+      setImage(f);
+    });
+
+    ['dragenter','dragover'].forEach(evt => el.drop.addEventListener(evt, e=>{
+      e.preventDefault(); el.drop.style.background = 'var(--brand-100)';
+    }));
+    ['dragleave','drop'].forEach(evt => el.drop.addEventListener(evt, e=>{
+      e.preventDefault(); el.drop.style.background = 'var(--brand-50)';
+    }));
+    el.drop.addEventListener('drop', e=>{
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if(f && /^image\/(png|jpeg|webp)$/i.test(f.type)) setImage(f);
+    });
+
+    // ---------- Lettura immagine → bitmap ----------
+    async function fileToBitmap(file){
+      if('createImageBitmap' in window){
+        try{ return await createImageBitmap(file); }catch(_){}
+      }
+      return await new Promise((res,rej)=>{
+        const img = new Image();
+        img.onload = ()=> res(img);
+        img.onerror = rej;
+        img.src = URL.createObjectURL(file);
+      });
+    }
+
+    // ---------- Campionamento pixel + bucket color ----------
+    function extractTopColors(imgOrBitmap, maxSide=512, bucketsPerChannel=16, topN=5){
+      // ridimensiona per performance
+      const w = imgOrBitmap.width, h = imgOrBitmap.height;
+      const scale = Math.min(1, maxSide / Math.max(w,h));
+      const cw = Math.max(1, Math.round(w*scale));
+      const ch = Math.max(1, Math.round(h*scale));
+
+      const canvas = el.work;
+      canvas.width = cw; canvas.height = ch;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(imgOrBitmap, 0, 0, cw, ch);
+
+      const { data } = ctx.getImageData(0,0,cw,ch);
+
+      // quantizzazione: 0..255 → 0..(bucketsPerChannel-1)
+      const step = 256 / bucketsPerChannel; // es. 16 ⇒ step 16
+      const stats = new Map(); // key -> {count, rSum, gSum, bSum}
+
+      for(let i=0;i<data.length;i+=4){
+        const a = data[i+3];
+        if(a === 0) continue; // ignora completamente trasparenti
+        const r = data[i], g = data[i+1], b = data[i+2];
+
+        const rq = Math.floor(r / step);
+        const gq = Math.floor(g / step);
+        const bq = Math.floor(b / step);
+        const key = (rq<<8) | (gq<<4) | bq; // 12 bit (4+4+4) se buckets=16
+
+        let s = stats.get(key);
+        if(!s){ s = {count:0, rSum:0, gSum:0, bSum:0}; stats.set(key, s); }
+        s.count++; s.rSum+=r; s.gSum+=g; s.bSum+=b;
+      }
+
+      // media per ogni bucket e ordinamento per frequenza
+      const palette = [];
+      stats.forEach((s, key)=>{
+        const r = Math.round(s.rSum / s.count);
+        const g = Math.round(s.gSum / s.count);
+        const b = Math.round(s.bSum / s.count);
+        palette.push({ rgb:[r,g,b], count:s.count });
+      });
+      palette.sort((a,b)=> b.count - a.count);
+
+      return palette.slice(0, topN);
+    }
+
+    // ---------- Render risultati ----------
+    function renderResults(palette){
+      el.results.innerHTML = '';
+      if(!palette || palette.length === 0){
+        el.results.innerHTML = '<div class="text-sm text-gray-500">Nessun colore estratto.</div>';
+        return;
+      }
+      palette.forEach((p, idx)=>{
+        const [r,g,b] = p.rgb;
+        const hex = rgbToHex(r,g,b);
+
+        const row = document.createElement('div');
+        row.className = 'grid grid-cols-12 gap-3 items-center';
+
+        const left = document.createElement('div');
+        left.className = 'col-span-3 sm:col-span-2';
+        const sw = document.createElement('div');
+        sw.className = 'swatch';
+        sw.style.background = hex;
+        sw.title = `#${idx+1} • ${hex}`;
+        left.appendChild(sw);
+
+        const mid = document.createElement('div');
+        mid.className = 'col-span-5 sm:col-span-5 text-sm';
+        const rgbSpan = document.createElement('span');
+        rgbSpan.className = 'copyable px-2 py-1 inline-block';
+        rgbSpan.textContent = `rgb(${r}, ${g}, ${b})`;
+        rgbSpan.addEventListener('click', ()=> copyText(rgbSpan.textContent));
+        mid.appendChild(rgbSpan);
+
+        const right = document.createElement('div');
+        right.className = 'col-span-4 sm:col-span-5 text-sm';
+        const hexSpan = document.createElement('span');
+        hexSpan.className = 'copyable px-2 py-1 inline-block';
+        hexSpan.textContent = hex;
+        hexSpan.addEventListener('click', ()=> copyText(hex));
+        right.appendChild(hexSpan);
+
+        row.appendChild(left); row.appendChild(mid); row.appendChild(right);
+        el.results.appendChild(row);
+      });
+    }
+
+    // ---------- Flow ----------
+    el.analyze.addEventListener('click', async ()=>{
+      if(!currentFile) return;
+      try{
+        el.analyze.disabled = true;
+        el.status.textContent = 'Analisi…';
+        const bmp = await fileToBitmap(currentFile);
+        const top = extractTopColors(bmp, 512, 16, 5);
+        renderResults(top);
+        // totale pixel considerati ≈ area canvas
+        el.status.textContent = 'Fatto ✓';
+      }catch(err){
+        console.error(err);
+        el.status.textContent = 'Errore durante l’analisi.';
+      }finally{
+        el.analyze.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
